@@ -1,0 +1,23 @@
+Booot C++ Port — Stage 21
+
+Modified:
+- cpp-port/booot_search.cpp
+- cpp-port/booot_search_test.cpp
+- cpp-port/BOOOT-CPP-PORT-STAGE21.md
+- cpp-port/Booot-CPP-Port-Stage21-CHANGELOG.txt
+
+Changes:
+1. Restore Pascal UpdateFullHistory semantics at completed interior nodes.
+2. Penalize all failed quiet and capture moves with the full history bonus.
+3. Restore Pascal's best-move bonus-depth adjustment and quiet-history update threshold.
+4. Correct shallow static futility and SEE pruning to use the predicted depth from the unadjusted LMR table reduction and static evaluation rather than TT-improved eval.
+5. Restore Pascal's time-allocation formulas, reserve allocation, aspiration reserve extension, best-move stability handling, and 70% normal-budget stop threshold.
+6. Add regression assertions for the MCEC 30+0.5 allocation (2250 ms normal / 7500 ms reserve).
+
+Validation:
+- Host UCI build: PASS.
+- Search regression executable: PASS.
+- Stage 16/17 integration checks: PASS.
+- Stage 18 synthetic embedded-network fixture test: PASS in isolated workspace.
+- Stage 19 fixed-buffer and AArch64 SDOT checks: PASS.
+- Android NDK and device tournament validation: PENDING.

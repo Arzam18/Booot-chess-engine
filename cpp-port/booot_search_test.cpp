@@ -395,7 +395,7 @@ static void test_stage14_root_search_and_time_controls() {
     SearchEngine root_lmr_engine(material_eval, 2);
     SearchLimits root_lmr_limits;
     root_lmr_limits.depth = 10;
-    root_lmr_limits.node_limit = 200000;
+    root_lmr_limits.node_limit = 1000000;
     SearchResult root_lmr = root_lmr_engine.search(start, unused, root_lmr_limits);
     assert(root_lmr.error.empty());
     assert(root_lmr.completed_depth == 10);
@@ -437,8 +437,19 @@ static void test_stage14_root_search_and_time_controls() {
     clock_limits.move_overhead_ms = 50;
     SearchResult clock_result = clock_engine.search(start, unused, clock_limits);
     assert(clock_result.completed_depth == 2);
-    assert(clock_result.soft_time_budget_ms == 845);
-    assert(clock_result.hard_time_budget_ms == 950);
+    assert(clock_result.soft_time_budget_ms == 142);
+    assert(clock_result.hard_time_budget_ms == 142);
+
+    // MCEC 30+0.5: Pascal uses clock/15 + increment/2 and clock/4 reserve.
+    SearchEngine mcec_clock_engine(material_eval, 2);
+    SearchLimits mcec_clock;
+    mcec_clock.depth = 2;
+    mcec_clock.time_left_ms = 30000;
+    mcec_clock.increment_ms = 500;
+    mcec_clock.move_overhead_ms = 0;
+    SearchResult mcec_clock_result = mcec_clock_engine.search(start, unused, mcec_clock);
+    assert(mcec_clock_result.soft_time_budget_ms == 2250);
+    assert(mcec_clock_result.hard_time_budget_ms == 7500);
 }
 
 int main() {

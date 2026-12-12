@@ -842,7 +842,9 @@ int SearchEngine::alpha_beta(Position& position, NNUEState& nnue, int depth,
     Move best_move = 0;
     int searched = 0;
     std::array<Move, MoveList::kCapacity> failed_quiets{};
+    std::array<Move, MoveList::kCapacity> failed_captures{};
     std::size_t failed_quiet_count = 0;
+    std::size_t failed_capture_count = 0;
 
     while (auto candidate = picker.next()) {
         const Move move = *candidate;
@@ -885,11 +887,19 @@ int SearchEngine::alpha_beta(Position& position, NNUEState& nnue, int depth,
             }
         }
 
-        if (quiet && !checked && depth <= 7 && best_value > -kSearchWinScore &&
+        if (!capture && !checked && best_value > -kSearchWinScore &&
             position.non_pawn_material[position.side_to_move] > 0 && !gives_check) {
-            const int margin = kStatixMargin * std::max(0, new_depth) + kFutilityMargin;
-            if (eval + margin <= alpha) continue;
-            if (!good_see(move, position, -10 * new_depth * new_depth)) continue;
+            // Pascal computes preddepth from the unadjusted LMR table entry
+            // before applying TT-PV, cut-node, killer, check, or history tweaks.
+            const int base_reduction = lmr_reduction(depth, searched, improving,
+                false, false, false, false, false, false, false, 0);
+            const int predicted_depth = std::max(1, new_depth - base_reduction);
+            if (predicted_depth < 7) {
+                const int futility_value = static_eval +
+                    kStatixMargin * predicted_depth + kFutilityMargin;
+                if (futility_value <= alpha) continue;
+            }
+            if (!good_see(move, position, -10 * predicted_depth * predicted_depth)) continue;
         } else if (!checked && (capture || promotion) && !good_see(move, position, -100 * depth)) {
             // Avoid pruning checks and all evasions; this branch is only applied
             // after the legality test and only outside check.
@@ -993,23 +1003,15 @@ int SearchEngine::alpha_beta(Position& position, NNUEState& nnue, int depth,
                 alpha = value;
                 best_move = move;
                 update_pv(ply, move);
-                if (alpha >= beta) {
-                    if (quiet) {
-                        const int bonus = MoveHistory::stat_bonus(depth);
-                        history_.update_quiet(position, move, bonus, ply, context);
-                        history_.update_killer_and_counter(position, move, ply, stack_[ply - 1].valid ? stack_[ply - 1].move : 0);
-                        for (std::size_t i = 0; i < failed_quiet_count; ++i)
-                            history_.update_quiet(position, failed_quiets[i], -bonus / 2, ply, context);
-                    } else {
-                        history_.update_capture(position, move,
-                                                MoveHistory::stat_bonus(depth));
-                    }
-                    break;
-                }
+                if (alpha >= beta) break;
             }
         }
-        if (quiet && move != best_move && failed_quiet_count < failed_quiets.size())
-            failed_quiets[failed_quiet_count++] = move;
+        if (move != best_move) {
+            if (quiet && failed_quiet_count < failed_quiets.size())
+                failed_quiets[failed_quiet_count++] = move;
+            else if (capture && failed_capture_count < failed_captures.size())
+                failed_captures[failed_capture_count++] = move;
+        }
         stack_[ply].valid = false;
     }
 
@@ -1018,6 +1020,27 @@ int SearchEngine::alpha_beta(Position& position, NNUEState& nnue, int depth,
         generate_legal_moves(position, legal);
         if (legal.empty()) best_value = checked ? -kSearchMate + ply : 0;
         else if (best_value == -kSearchInfinity) best_value = checked ? -kSearchMate + ply : eval;
+    }
+
+    if (!stopped_ && excluded_move == 0 && best_move != 0) {
+        // Match uSort.UpdateFullHistory: update the completed node's best move
+        // and penalize every previously searched move that did not become best.
+        const int margin = best_value - beta;
+        const int bonus = MoveHistory::stat_bonus(depth + (margin >= 6 ? 1 : 0));
+        if (move_is_capture(best_move)) {
+            history_.update_capture(position, best_move, bonus);
+        } else {
+            history_.update_killer_and_counter(position, best_move, ply,
+                ply > 0 && stack_[ply - 1].valid ? stack_[ply - 1].move : 0);
+            if (failed_quiet_count > 1 || depth > 4)
+                history_.update_quiet(position, best_move, bonus, ply, context);
+            for (std::size_t i = 0; i < failed_quiet_count; ++i)
+                if (failed_quiets[i] != best_move)
+                    history_.update_quiet(position, failed_quiets[i], -bonus, ply, context);
+        }
+        for (std::size_t i = 0; i < failed_capture_count; ++i)
+            if (failed_captures[i] != best_move)
+                history_.update_capture(position, failed_captures[i], -bonus);
     }
 
     if (!stopped_ && excluded_move == 0) {
@@ -1165,10 +1188,12 @@ int SearchEngine::root_search(Position& position, NNUEState& nnue,
         if (move_is_capture(best_move)) {
             history_.update_capture(position, best_move, bonus);
         } else {
-            history_.update_quiet(position, best_move, bonus, 0, MoveHistoryContext{});
             history_.update_killer_and_counter(position, best_move, 0, 0);
+            if (failed_quiets.size() > 1 || depth > 4)
+                history_.update_quiet(position, best_move, bonus, 0, MoveHistoryContext{});
             for (Move failed : failed_quiets)
-                history_.update_quiet(position, failed, -bonus, 0, MoveHistoryContext{});
+                if (failed != best_move)
+                    history_.update_quiet(position, failed, -bonus, 0, MoveHistoryContext{});
         }
         for (Move failed : failed_captures)
             history_.update_capture(position, failed, -bonus);
@@ -1216,39 +1241,39 @@ SearchResult SearchEngine::search(Position& root, NNUEState& root_nnue,
     history_prunes_ = 0;
     search_start_ = std::chrono::steady_clock::now();
 
-    // Time allocation: a fixed movetime reserves the configured overhead;
-    // otherwise allocate roughly 1/moves_to_go (default 30) plus 3/4 increment.
-    // Explicit limits override the automatic budget and are useful to UCI hosts.
+    // Match uUci.SetRemain/Parser time allocation. Booot uses a normal
+    // per-move budget plus a reserve (clock/4) when the clock is healthy.
+    // Explicit soft/hard limits remain available for diagnostics and hosts.
     std::uint64_t soft_ms = limits.soft_time_limit_ms;
     std::uint64_t hard_ms = limits.hard_time_limit_ms;
     const std::uint64_t overhead = limits.move_overhead_ms;
-    const auto saturating_add = [](std::uint64_t a, std::uint64_t b) {
-        return b > std::numeric_limits<std::uint64_t>::max() - a
-            ? std::numeric_limits<std::uint64_t>::max() : a + b;
-    };
-    const auto saturating_times_three = [](std::uint64_t value) {
-        return value > std::numeric_limits<std::uint64_t>::max() / 3
-            ? std::numeric_limits<std::uint64_t>::max() : value * 3;
-    };
+    const std::uint64_t clock = limits.time_left_ms > overhead
+        ? limits.time_left_ms - overhead : (limits.time_left_ms ? 1 : 0);
     if (limits.move_time_ms != 0) {
         const std::uint64_t usable = limits.move_time_ms > overhead
             ? limits.move_time_ms - overhead : 1;
-        if (soft_ms == 0) soft_ms = std::max<std::uint64_t>(1, usable * 3 / 4);
-        if (hard_ms == 0) hard_ms = std::max<std::uint64_t>(1, usable);
-    } else if (limits.time_left_ms != 0) {
-        const std::uint64_t usable = limits.time_left_ms > overhead
-            ? limits.time_left_ms - overhead : 1;
-        const std::uint64_t horizon = limits.moves_to_go != 0
-            ? std::clamp<std::uint64_t>(limits.moves_to_go, 1, 80) : 30;
-        const std::uint64_t increment_share = limits.increment_ms - limits.increment_ms / 4;
-        const std::uint64_t base = usable / horizon;
-        const std::uint64_t auto_soft = std::min(usable,
-            saturating_add(base, increment_share));
-        const std::uint64_t auto_hard = std::min(usable,
-            std::max(saturating_times_three(auto_soft),
-                     saturating_add(auto_soft, limits.increment_ms)));
-        if (soft_ms == 0) soft_ms = std::max<std::uint64_t>(1, auto_soft);
-        if (hard_ms == 0) hard_ms = std::max<std::uint64_t>(1, auto_hard);
+        if (soft_ms == 0) soft_ms = usable;
+        if (hard_ms == 0) hard_ms = usable;
+    } else if (clock != 0) {
+        std::uint64_t normal_time = 0;
+        std::uint64_t reserve_time = 0;
+        if (limits.moves_to_go != 0) {
+            const std::uint64_t moves = limits.moves_to_go;
+            normal_time = moves > 1 ? clock / moves : clock / 2;
+            // Original Pascal raises the per-move allocation by 50% while
+            // still in the first half of the established time-control horizon.
+            if (moves > 1) normal_time += normal_time / 2;
+            reserve_time = (clock > 1000 && moves > 1) ? clock / 4 : normal_time;
+        } else if (limits.increment_ms != 0) {
+            normal_time = clock / 15 + limits.increment_ms / 2;
+            reserve_time = clock > 1000 ? clock / 4 : normal_time;
+        } else {
+            normal_time = clock / 30;
+            reserve_time = clock > 2000 ? normal_time * 2 : normal_time;
+        }
+        if (reserve_time < normal_time) reserve_time = normal_time;
+        if (soft_ms == 0) soft_ms = std::max<std::uint64_t>(1, normal_time);
+        if (hard_ms == 0) hard_ms = std::max<std::uint64_t>(1, reserve_time);
     }
     if (hard_ms == 0 && soft_ms != 0) hard_ms = soft_ms;
     if (soft_ms == 0 && hard_ms != 0) soft_ms = std::max<std::uint64_t>(1, hard_ms * 3 / 4);
@@ -1299,6 +1324,7 @@ SearchResult SearchEngine::search(Position& root, NNUEState& root_nnue,
     } else {
         tt_.new_search();
         Move last_best = 0;
+        Move previous_iteration_best = 0;
         int last_score = 0;
         const int max_depth = std::clamp(limits.depth, 1, kSearchMaxPly - 1);
         for (int depth = 1; depth <= max_depth; ++depth) {
@@ -1317,12 +1343,14 @@ SearchResult SearchEngine::search(Position& root, NNUEState& root_nnue,
                                     alpha, beta, last_best);
                 if (stopped_) break;
                 if (score <= alpha) {
+                    if (has_hard_deadline_) soft_deadline_ = hard_deadline_;
                     hbc = 0;
                     ++aspiration_fail_lows_;
                     beta = (alpha + beta) / 2;
                     delta += delta / 4 + 2;
                     alpha = std::max(-kSearchInfinity, score - delta);
                 } else if (score >= beta) {
+                    if (has_hard_deadline_) soft_deadline_ = hard_deadline_;
                     ++aspiration_fail_highs_;
                     if (std::abs(score) < 1200 && hbc < depth - 1) ++hbc;
                     delta += delta / 4 + 2;
@@ -1334,6 +1362,15 @@ SearchResult SearchEngine::search(Position& root, NNUEState& root_nnue,
             if (last_best == 0 && pv_length_[0] > 0) last_best = pv_table_[0][0];
             result.best_move = last_best;
             result.score = last_score;
+            if (has_soft_deadline_) {
+                if (last_best == previous_iteration_best) {
+                    soft_deadline_ = search_start_ + std::chrono::milliseconds(
+                        std::max<std::uint64_t>(1, soft_ms * 7 / 10));
+                } else if (has_hard_deadline_) {
+                    soft_deadline_ = hard_deadline_;
+                }
+            }
+            previous_iteration_best = last_best;
             result.completed_depth = depth;
             result.nodes = nodes_;
             result.principal_variation.clear();
