@@ -94,7 +94,7 @@ void UCIProtocol::handle_line(const std::string& line, bool& quit) {
     if (words.empty()) return;
     const std::string& command = words[0];
     if (command == "uci") {
-        send_line("id name Booot 7.4 C++ Port");
+        send_line("id name Booot 7.4");
         send_line("id author Booot contributors / Mobile C++ port");
         send_line("option name Hash type spin default 16 min 1 max 1024");
         send_line("option name Threads type spin default 1 min 1 max 1");

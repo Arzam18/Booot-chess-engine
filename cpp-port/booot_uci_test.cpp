@@ -54,7 +54,7 @@ static void test_uci_handshake_position_and_search() {
     UCIProtocol protocol(engine, delayed_input, output);
     assert(protocol.run() == 0);
     const std::string text = output.str();
-    assert(text.find("id name Booot 7.4 C++ Port") != std::string::npos);
+    assert(text.find("id name Booot 7.4") != std::string::npos);
     assert(text.find("option name Hash type spin") != std::string::npos);
     assert(text.find("uciok") != std::string::npos);
     assert(text.find("readyok") != std::string::npos);
@@ -110,7 +110,7 @@ static void test_uci_handshake_without_networks() {
     UCIProtocol protocol(engine, input, output, false);
     assert(protocol.run() == 0);
     const std::string text = output.str();
-    assert(text.find("id name Booot 7.4 C++ Port") != std::string::npos);
+    assert(text.find("id name Booot 7.4") != std::string::npos);
     assert(text.find("uciok") != std::string::npos);
     assert(text.find("readyok") != std::string::npos);
     assert(text.find("search disabled: original Booot 7.4 NNUE networks are not loaded") != std::string::npos);

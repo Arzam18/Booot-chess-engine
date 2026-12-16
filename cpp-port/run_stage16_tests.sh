@@ -27,7 +27,7 @@ mkdir -p "$BUILD/empty-networks"
 printf 'uci\nisready\nposition startpos\ngo depth 2\nquit\n' | \
   "$BUILD/booot-uci-host" --network-dir "$BUILD/empty-networks" \
   >"$BUILD/out.txt" 2>"$BUILD/err.txt"
-grep -q 'id name Booot 7.4 C++ Port' "$BUILD/out.txt"
+grep -q 'id name Booot 7.4' "$BUILD/out.txt"
 grep -q 'uciok' "$BUILD/out.txt"
 grep -q 'readyok' "$BUILD/out.txt"
 grep -q 'search disabled: original Booot 7.4 NNUE networks are not loaded' "$BUILD/out.txt"
